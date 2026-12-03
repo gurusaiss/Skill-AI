@@ -60,37 +60,38 @@ async function companyFor(id) {
 const remindersFor = (assessmentId, userId) => Reminders.getByAssignment(assessmentId, userId).catch(() => []);
 
 /**
- * Deduplicate rows to show ONLY the latest/current status for each employee + assessment pair.
- * Completed status strictly replaces In Progress / Not Started / Overdue.
+ * Deduplicate rows to show ONLY ONE row per employee with their latest/current status.
+ * Completed status strictly replaces In Progress / Overdue / Not Started, and among
+ * equal statuses the most recent timestamp wins (no duplicate employee names).
  */
 export function deduplicateAssessmentRows(rows) {
   if (!Array.isArray(rows) || rows.length <= 1) return rows || [];
   const map = new Map();
-  const getWeight = (status) => {
-    const s = String(status || '').toLowerCase();
+  const getWeight = (r) => {
+    const s = String(r?.status || '').toLowerCase();
     if (s.includes('complete') || s.includes('submitted')) return 4;
     if (s.includes('progress')) return 3;
     if (s.includes('overdue')) return 2;
     if (s.includes('not started') || s.includes('assigned')) return 1;
-    return 0;
+    // Submitted report rows without an explicit status field are completed.
+    return r?.pending ? 0 : 4;
   };
   const getTime = (r) => {
-    const d = r.completedAt || r.startedAt || r.windowStart || r.assignedAt;
+    const d = r?.submittedAt || r?.completedAt || r?.startedAtResolved || r?.startedAt || r?.attemptStartedAt || r?.windowStart || r?.assignedAt || r?.dueAt || r?.deadline;
     const t = d ? new Date(d).getTime() : 0;
     return Number.isFinite(t) ? t : 0;
   };
 
   for (const r of rows) {
-    const empKey = String(r.userId || r.employeeId || r.email || '').trim().toLowerCase();
-    const assessKey = String(r.assessmentId || r.assessmentTitle || '').trim().toLowerCase();
-    const key = `${empKey}:::${assessKey}`;
+    const empKey = String(r.userId || r.user_id || r.submittedBy || r.staffId || r.employeeId || r.email || r.userName || r.employeeName || '').trim().toLowerCase();
+    const key = empKey || String(r.id || Math.random());
 
     if (!map.has(key)) {
       map.set(key, r);
     } else {
       const existing = map.get(key);
-      const candWeight = getWeight(r.status);
-      const existWeight = getWeight(existing.status);
+      const candWeight = getWeight(r);
+      const existWeight = getWeight(existing);
 
       if (candWeight > existWeight) {
         map.set(key, r);

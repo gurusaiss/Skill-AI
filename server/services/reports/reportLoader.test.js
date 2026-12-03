@@ -79,14 +79,29 @@ describe('deduplicateAssessmentRows - Latest Status Only acceptance requirement'
     expect(deduplicated[0].scorePct).toBe(92);
   });
 
-  it('preserves separate records for genuinely different assessments for the same employee', () => {
+  it('collapses multiple assessments/statuses for the same employee into ONE latest-status row (no duplicate names)', () => {
     const rows = [
-      { userId: 'emp_101', assessmentId: 'assess_sql', status: 'Completed', completedAt: '2026-11-18T14:30:00Z' },
-      { userId: 'emp_101', assessmentId: 'assess_python', status: 'In progress', startedAt: '2026-11-18T15:00:00Z' },
+      { userId: 'emp_divya', employeeName: 'Anakapalli Divya', assessmentId: 'a1', assessmentTitle: 'Senior Process Specialist-Advantix', status: 'Not started', assignedAt: '2026-11-10T09:00:00Z' },
+      { userId: 'emp_divya', employeeName: 'Anakapalli Divya', assessmentId: 'a2', assessmentTitle: 'Pre-Assessment: Senior Process Specialist', status: 'Not started', assignedAt: '2026-11-12T09:00:00Z' },
+      { userId: 'emp_divya', employeeName: 'Anakapalli Divya', assessmentId: 'a3', assessmentTitle: 'Senior Process Specialist-AMI Invoice', status: 'Completed', completedAt: '2026-11-18T14:30:00Z', scorePct: 95 },
     ];
 
     const deduplicated = deduplicateAssessmentRows(rows);
-    expect(deduplicated).toHaveLength(2);
-    expect(deduplicated.map(r => r.assessmentId).sort()).toEqual(['assess_python', 'assess_sql']);
+    expect(deduplicated).toHaveLength(1);
+    expect(deduplicated[0].userId).toBe('emp_divya');
+    expect(deduplicated[0].assessmentId).toBe('a3');
+    expect(deduplicated[0].status).toBe('Completed');
+  });
+
+  it('picks the most recent completion when an employee completed multiple assessments', () => {
+    const rows = [
+      { userId: 'emp_101', assessmentId: 'assess_old', status: 'Completed', submittedAt: '2026-11-10T10:00:00Z', score: 75 },
+      { userId: 'emp_101', assessmentId: 'assess_new', status: 'Completed', submittedAt: '2026-11-20T14:30:00Z', score: 90 },
+    ];
+
+    const deduplicated = deduplicateAssessmentRows(rows);
+    expect(deduplicated).toHaveLength(1);
+    expect(deduplicated[0].assessmentId).toBe('assess_new');
+    expect(deduplicated[0].score).toBe(90);
   });
 });

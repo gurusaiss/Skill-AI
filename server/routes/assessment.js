@@ -1613,7 +1613,8 @@ router.get('/reports/all', authenticate, requireRole('admin', 'manager'), async 
       } catch (e) { console.warn('[reports/all] pending rows skipped:', e.message); }
     }
 
-    res.json({ success: true, data: enriched, error: null });
+    const deduplicated = deduplicateAssessmentRows(enriched);
+    res.json({ success: true, data: deduplicated, error: null });
   } catch (e) {
     console.error('[assessments/:id/report]', e.message);
     res.status(500).json({ success: false, data: null, error: 'Failed to load reports' });
