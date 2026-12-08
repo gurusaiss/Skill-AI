@@ -5,7 +5,7 @@
  * (both through getVisibleEmployeeIds, the single source of truth).
  */
 import UserStore from '../UserStore.js';
-import { Companies } from '../DataStore.js';
+import { Companies, Groups } from '../DataStore.js';
 import * as db from '../../db/store.js';
 import { getVisibleEmployeeIds } from '../ManagerScope.js';
 import { ensureUsers } from './reportLoader.js';
@@ -131,17 +131,29 @@ export async function loadModuleRows(actor, { now = new Date() } = {}) {
   const visible = await getVisibleEmployeeIds(actor);
   const all = await UserStore.getAssignments({});
   const mine = (all || []).filter(a => isModuleAssignment(a) && visible.has(a.assigned_to_user || a.assignedToUser));
-  const [userById, moduleById, company] = await Promise.all([
+  const [userById, moduleById, company, groups] = await Promise.all([
     loadUsers(),
     loadModules([...new Set(mine.map(a => a.assignable_id || a.assignableId).filter(Boolean))]),
     companyFor(actor.companyId),
+    Groups.getAll().catch(() => []),
   ]);
   await ensureUsers(userById, mine.map(a => a.assigned_to_user || a.assignedToUser));
+
+  const groupByEmp = new Map();
+  for (const g of groups || []) {
+    for (const eid of g.employeeIds || []) {
+      if (!groupByEmp.has(eid)) groupByEmp.set(eid, g);
+    }
+  }
 
   const allItems = mine.map((a) => {
     const ownerId = a.assigned_to_user || a.assignedToUser;
     const user = findUser(userById, ownerId);
-    const manager = user?.managerId ? (findUser(userById, user.managerId) || null) : null;
+    const group = groupByEmp.get(ownerId) || null;
+    const mgrId = user?.managerId || user?.manager_id || group?.managerId;
+    const manager = mgrId
+      ? (findUser(userById, mgrId) || (group?.managerName ? { userId: mgrId, name: group.managerName } : null))
+      : null;
     return {
       assignment: a,
       row: buildEngagement({ assignment: a, module: moduleById.get(a.assignable_id || a.assignableId) || null, user, manager, company, light: true, now }),
@@ -179,7 +191,7 @@ export async function loadModuleDetail(actor, assignmentId, { now = new Date(), 
   const visible = ctx?.visible || await getVisibleEmployeeIds(actor);
   if (!visible.has(ownerId)) return { error: 'forbidden' };
   const user = findUser(ctx?.userById, ownerId) || await UserStore.getUserById(ownerId).catch(() => null);
-  const managerId = user?.managerId;
+  const managerId = user?.managerId || user?.manager_id;
   const manager = managerId ? (findUser(ctx?.userById, managerId) || await UserStore.getUserById(managerId).catch(() => null)) : null;
   const modId = a.assignable_id || a.assignableId;
   const mod = ctx?.moduleById?.get(modId) || await db.getModuleById(modId).catch(() => null);
@@ -195,6 +207,7 @@ export async function loadDetails(actor, rows, { maxQuestions = 5000, now = new 
     moduleById: await loadModules([...new Set(rows.map(r => r.moduleId).filter(Boolean))]),
     company: await companyFor(actor.companyId),
   };
+  await ensureUsers(ctx.userById, rows.map(r => r.userId));
   const out = [];
   let questionCount = 0;
   let truncated = false;

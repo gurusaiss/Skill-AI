@@ -76,6 +76,12 @@ router.get('/all', authenticate, async (req, res) => {
     const allAssignments = assignmentsRaw.status === 'fulfilled' ? (assignmentsRaw.value || []) : [];
     const allModules = modulesRaw.status === 'fulfilled' ? (modulesRaw.value || []) : [];
 
+    const userById = new Map();
+    for (const u of allUsers) {
+      if (u.userId) userById.set(u.userId, u);
+      if (u.id) userById.set(u.id, u);
+    }
+
     // Build a quick lookup map: moduleId → title
     const moduleNameMap = {};
     (Array.isArray(allModules) ? allModules : allModules.modules || []).forEach(m => {
@@ -140,10 +146,19 @@ router.get('/all', authenticate, async (req, res) => {
         ? Math.round((completed.length / dedupedAssignments.length) * 100)
         : 0;
 
+      const managerUser = u.managerId ? userById.get(u.managerId) : null;
+      const staffId = u.employeeId || u.employee_id || u.empId || '';
+
       return {
         userId: uid,
+        employeeId: staffId,
+        staffId,
         employeeName: u.name || u.email || 'Unknown',
         email: u.email || '',
+        phone: u.phone || u.phoneNumber || '',
+        department: u.department || '',
+        managerId: u.managerId || null,
+        managerName: managerUser?.name || managerUser?.email || u.managerName || '',
         totalAssignments: dedupedAssignments.length,
         completedAssignments: completed.length,
         completionRate,
@@ -162,6 +177,9 @@ router.get('/all', authenticate, async (req, res) => {
           assignableType: a.assignable_type,
           status: a.status,
           progress: a.progress || 0,
+          assignedAt: a.assigned_at || a.assignedAt || a.created_at || null,
+          startedAt: a.started_at || a.startedAt || null,
+          completedAt: a.completed_at || a.completedAt || (a.status === 'completed' ? (a.updated_at || a.updatedAt || null) : null),
           dueDate: a.due_date,
           priority: a.priority,
         })),

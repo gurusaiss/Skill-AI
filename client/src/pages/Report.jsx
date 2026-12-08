@@ -200,19 +200,21 @@ function AdminReportView({ user, navigate }) {
         id: `m-${r.userId}-${a.id}`,
         type: 'module',
         employeeId: r.userId || '—',
-        staffId: '',
+        staffId: r.staffId || r.employeeId || '',
         employeeName: r.employeeName || '—',
         email: r.email || '—',
         jobRole: r.jobRole || '—',
+        department: r.department || '',
         name: a.moduleName || 'Unknown Module',
         status: a.status || 'assigned',
         score: null, // modules track progress, not a graded score
         progress: a.progress || 0,
         scoreOrCompletion: a.progress || 0, // unified field kept for sorting
-        assignedDate: null,
+        assignedDate: a.assignedAt || null,
         deadline: a.dueDate || null,
-        completedDate: a.status === 'completed' ? (a.dueDate || null) : null,
-        manager: employeeMeta[r.userId]?.manager || '—',
+        startedAt: a.startedAt || null,
+        completedDate: a.completedAt || (a.status === 'completed' ? (a.dueDate || null) : null),
+        manager: r.managerName || employeeMeta[r.userId]?.manager || '—',
         group: employeeMeta[r.userId]?.group || '—',
       }))
     );
