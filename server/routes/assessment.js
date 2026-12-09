@@ -2470,427 +2470,14 @@ For EACH weak area, write one concrete, specific improvement recommendation (1-2
     }
 
     // ── Post-assessment training module generation (adaptive & idempotent) ──────
-    setImmediate(async () => {
-      const pmRecordId = `pm_${report.id}`;
-      const targetUserId = req.user.userId;
-      try {
-        const companySettings = await PlatformSettings.getByCompany(req.user.companyId || 'default').catch(() => null);
-        const autoModuleDisabled = assessment.autoGenerateModules === false ||
-                                  companySettings?.general?.autoPostAssessmentModules === false;
-
-        const user = await UserStore.getUserById(targetUserId).catch(() => null);
-        const score = report.score || 0;
-        const hasGaps = (report.weakAreas && report.weakAreas.length > 0) || (report.missingCompetencies && report.missingCompetencies.length > 0);
-
-        if (autoModuleDisabled || (score >= 95 && !hasGaps)) {
-          console.log(`[post-assessment] Auto module not required for assessment=${req.params.id} user=${targetUserId} (score=${score}, hasGaps=${hasGaps}).`);
-          await Reports.update(report.id, { moduleGenerationStatus: 'not_required' }).catch(() => {});
-          await PendingModules.create({
-            id: pmRecordId,
-            assessmentId: req.params.id,
-            assessmentTitle: assessment.title || 'Assessment',
-            reportId: report.id,
-            userId: targetUserId,
-            userName: user?.name || req.user.name || 'Employee',
-            companyId: req.user.companyId || 'default',
-            status: 'not_required',
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          }).catch(() => {});
-          return;
-        }
-
-        // Idempotency: skip if already assigned for this submission
-        const existingMA = (await ModuleAssignments.getByUserId(targetUserId).catch(() => [])).find(a => a.assessmentReportId === report.id);
-        if (existingMA) {
-          console.log(`[auto-assign] Module already assigned for report=${report.id}, skipping duplicate generation.`);
-          await Reports.update(report.id, { moduleGenerationStatus: 'assigned', generatedModuleId: existingMA.moduleId }).catch(() => {});
-          await PendingModules.update(pmRecordId, { status: 'assigned', moduleId: existingMA.moduleId, updatedAt: new Date().toISOString() }).catch(() => {});
-          return;
-        }
-
-        // 1. Pending status
-        await Reports.update(report.id, { moduleGenerationStatus: 'pending' }).catch(() => {});
-        await PendingModules.create({
-          id: pmRecordId,
-          assessmentId: req.params.id,
-          assessmentTitle: assessment.title || 'Assessment',
-          reportId: report.id,
-          userId: targetUserId,
-          userName: user?.name || req.user.name || 'Employee',
-          companyId: req.user.companyId || 'default',
-          status: 'pending',
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        }).catch(() => {});
-
-        // 2. Processing status
-        await Reports.update(report.id, { moduleGenerationStatus: 'processing' }).catch(() => {});
-        await PendingModules.update(pmRecordId, { status: 'processing', updatedAt: new Date().toISOString() }).catch(() => {});
-
-        console.log(`[auto-assign] Starting module generation for user=${targetUserId} report=${report.id}`);
-
-        const skills = report.weakAreas?.length > 0
-          ? report.weakAreas
-          : report.missingCompetencies?.length > 0
-            ? report.missingCompetencies
-            : ['Core Skills'];
-        const jdContext = (user?.jobDescription || '').slice(0, 2000);
-        const jdSkillsCtx = (user?.jdSkills || []).join(', ');
-        const jobRole = report.jobRole || user?.jobRole || 'Professional';
-        const classification = report.performanceClassification?.label || 'Average';
-
-        // ── Adaptive learning-path sizing (enterprise LMS pattern) ──────────
-        // Base length from performance classification, then adjusted by the
-        // actual number of skill gaps and JD complexity — so two employees with
-        // the same score but different gap profiles get different journeys.
-        const depthMap = {
-          'Critical':         { numSessions: 8, difficulty: 'beginner',     priority: 'urgent', pathType: 'Extended Learning Journey',  dailyMinutes: 60 },
-          'Needs Improvement':{ numSessions: 6, difficulty: 'intermediate', priority: 'high',   pathType: 'Structured Learning Plan',   dailyMinutes: 50 },
-          'Average':          { numSessions: 5, difficulty: 'intermediate', priority: 'high',   pathType: 'Standard Learning Plan',     dailyMinutes: 45 },
-          'Good':             { numSessions: 4, difficulty: 'intermediate', priority: 'medium', pathType: 'Focused Learning Plan',      dailyMinutes: 40 },
-          'Excellent':        { numSessions: 3, difficulty: 'advanced',     priority: 'medium', pathType: 'Targeted Skill Boost',       dailyMinutes: 35 },
-          'Outstanding':      { numSessions: 2, difficulty: 'advanced',     priority: 'low',    pathType: 'Refresher',                  dailyMinutes: 30 },
-        };
-        const base = depthMap[classification] || depthMap['Average'];
-        // Gap-count adjustment: many distinct gaps need more runway; very few need less.
-        const gapCount = skills.length;
-        let numSessions = base.numSessions;
-        if (gapCount >= 6) numSessions += 2;
-        else if (gapCount >= 4) numSessions += 1;
-        else if (gapCount <= 1 && numSessions > 3) numSessions -= 1;
-        // JD complexity adjustment: long, skill-dense JDs warrant slightly deeper coverage.
-        const jdComplexity = (user?.jdSkills?.length || 0) >= 8 || jdContext.length > 1500;
-        if (jdComplexity && numSessions < 10) numSessions += 1;
-        numSessions = Math.min(Math.max(numSessions, 2), 10);
-        const depth = { ...base, numSessions };
-
-        // Module generation — routed through GeminiService (multi-key Gemini + Cerebras/Groq
-        // fallback + rate-pacing) with an LLMCache tier, instead of a raw single-key Groq fetch.
-        let moduleContent = null;
-        {
-          try {
-            const prompt = `Design a personalized corporate learning journey for an employee based on their assessment results. You are an enterprise L&D instructional designer.
-
-=== PERSONALIZATION PRIORITY (highest first) ===
-1. Assessment performance: ${classification}, score ${score}%
-2. Specific skill gaps found in the assessment (listed below)
-3. Job Description requirements
-4. Job Role: ${jobRole}
-
-=== EMPLOYEE CONTEXT ===
-Job Role: ${jobRole}
-Classification: ${classification} (Score: ${score}%)
-Path Type: ${depth.pathType} (${depth.numSessions} days, ~${depth.dailyMinutes} min/day)
-${jdSkillsCtx ? `JD Skills: ${jdSkillsCtx}` : ''}
-${jdContext ? `Job Description:\n${jdContext}` : ''}
-
-=== SKILL GAPS (address ALL of these) ===
-${skills.map((s, i) => `${i + 1}. ${s}`).join('\n')}
-
-=== LEARNING JOURNEY DESIGN RULES ===
-1. Generate EXACTLY ${depth.numSessions} sessions — one per day, ~${depth.dailyMinutes} minutes each.
-2. Each session must directly address a specific skill gap above. Cover ALL gaps across the journey.
-3. Session content must match the employee's job domain (${jobRole}) — no generic tech content for non-technical roles.
-4. Progressive structure: Day 1 = foundations of the weakest area; middle days = applied practice per gap; the FINAL session = capstone that integrates all gaps (mark it "type": "capstone") with a realistic workplace case study and a slightly harder final quiz.
-5. Each session MUST include:
-   - learningObjectives: 2-3 specific "By the end of this session you will be able to..." statements
-   - topics, keyPoints (6-8 substantial, specific takeaways — this is the core content, not a summary afterthought)
-   - definitions: 3-4 domain-specific terms this employee needs for this exact topic, each with a precise definition
-   - explanation: 2-3 paragraphs teaching the material like a subject-matter expert briefing this specific employee — reference their actual JD wording or assessment gap wording where relevant, not generic industry boilerplate
-   - visual: ONLY when genuinely natural for this session's content — a flowchart for a real sequential process, or a bar/pie chart for genuinely comparable/proportional data; set type "none" and omit flowSteps/data otherwise. Never force one.
-   - quiz: 3-5 scenario-based multiple-choice questions on that day's topic
-6. Do NOT include a practical exercise or case study — the platform's quiz already handles applied assessment; keep this response focused on explanation/keyPoints/definitions/visual/quiz.
-7. Vary sentence structure and phrasing across sessions and avoid interchangeable filler ("plays a crucial role", "in today's fast-paced environment") — every session should read like it could only apply to THIS employee's actual role and gaps, not be reusable verbatim for a different one.
-8. Module-level: objectives (what the journey covers) and expectedOutcomes (observable on-the-job behaviors after completion).
-
-Return ONLY valid JSON matching exactly this structure:
-{
-  "title": "string (specific, not generic)",
-  "description": "string (2-3 sentences)",
-  "objectives": ["string", ...],
-  "expectedOutcomes": ["observable on-the-job behavior", ...],
-  "estimatedDuration": "${depth.numSessions} days",
-  "sessions": [
-    {
-      "title": "string",
-      "dayNumber": 1,
-      "type": "learning | capstone",
-      "duration": "${depth.dailyMinutes} mins",
-      "learningObjectives": ["By the end of this session...", ...],
-      "topics": ["string", ...],
-      "keyPoints": ["string", ...],
-      "definitions": [{"term": "string", "definition": "string"}, ...],
-      "explanation": "2-3 paragraphs, specific to this employee's role/gap/JD",
-      "visual": {
-        "type": "flowchart | bar | pie | none",
-        "title": "string",
-        "flowSteps": ["only when type is flowchart"],
-        "data": [{"label": "string", "value": 0}]
-      },
-      "quiz": [
-        {
-          "question": "scenario-based question",
-          "options": ["A) ...", "B) ...", "C) ...", "D) ..."],
-          "answer": "A",
-          "explanation": "string"
-        }
-      ]
-    }
-  ]
-}`;
-
-            const cacheKey = `autoassign_module_${LLMCache.hash(jobRole + skills.join(',') + classification + depth.numSessions + jdContext.slice(0, 100))}`;
-            const cached = LLMCache.get(cacheKey);
-            if (cached) {
-              moduleContent = cached;
-            } else {
-              const result = await GeminiService.generateJSON(prompt, '', { maxTokens: 8000 });
-              if (result?.sessions && Array.isArray(result.sessions) && result.sessions.length > 0) {
-                moduleContent = result;
-                LLMCache.set(cacheKey, moduleContent, LLMCache.TTL.MODULE);
-                console.log(`[auto-assign] Generated module: "${moduleContent.title}" with ${moduleContent.sessions?.length} sessions`);
-              }
-            }
-          } catch (e) {
-            console.warn('[auto-assign] Module generation failed:', e.message);
-          }
-        }
-
-        // Build sessions with day-based unlock dates
-        const startDate = new Date();
-        const rawSessions = moduleContent?.sessions?.length > 0
-          ? moduleContent.sessions
-          : Array.from({ length: depth.numSessions }, (_, i) => {
-              const isCapstone = i === depth.numSessions - 1;
-              // Non-wrapping: `skills[i % skills.length]` repeated the same
-              // gap verbatim every few days whenever there were fewer gaps
-              // than days, which is why fallback modules read identically
-              // day to day. Later days get an explicit progression stage.
-              const STAGES = ['Applied', 'Advanced', 'In Practice', 'Review & Integration'];
-              const s = i < skills.length
-                ? skills[i]
-                : `${skills[i % skills.length]} — ${STAGES[Math.min(Math.floor(i / skills.length) - 1, STAGES.length - 1)]}`;
-              return {
-                title: isCapstone ? `Day ${i + 1}: Capstone — Applying ${skills.slice(0, 3).join(', ')}` : `Day ${i + 1}: ${s}`,
-                dayNumber: i + 1,
-                type: isCapstone ? 'capstone' : 'learning',
-                duration: `${depth.dailyMinutes} mins`,
-                learningObjectives: isCapstone
-                  ? [`By the end of this session you will be able to integrate ${skills.slice(0, 3).join(', ')} in a realistic ${jobRole} scenario`]
-                  : [`By the end of this session you will be able to explain the core principles of ${s}`, `By the end of this session you will be able to apply ${s} in your daily ${jobRole} work`],
-                topics: [s],
-                keyPoints: [`Understanding ${s}`, `Applying ${s} in ${jobRole} context`, `Common pitfalls with ${s}`, `How ${s} connects to your day-to-day ${jobRole} responsibilities`],
-                definitions: [{ term: s, definition: `A skill area identified in your assessment as needing development, specific to the ${jobRole} role.` }],
-                explanation: `This session focuses on ${s}, one of the gap areas identified in your recent assessment. Strengthening ${s} directly supports your effectiveness as a ${jobRole}, and the concepts here build toward the capstone session where you'll apply everything together.`,
-                visual: { type: 'none' },
-                quiz: [{
-                  question: `What is the most important aspect of ${s} for a ${jobRole}?`,
-                  options: ['A) Memorizing theory only', `B) Applying ${s} practically`, 'C) Avoiding it entirely', 'D) Delegating to others'],
-                  answer: 'B',
-                  explanation: `Practical application of ${s} is critical for ${jobRole} effectiveness.`,
-                }],
-              };
-            });
-
-        // Same quiz-type normalization as modules.js — neither the LLM output
-        // above nor this file's own deterministic fallback quiz stamps a
-        // `type` field, and the employee-facing renderer gates strictly on
-        // it, leaving the answer area blank for anything unrecognized.
-        const KNOWN_QUIZ_TYPES = new Set(['mcq', 'fill_blank', 'subjective']);
-        rawSessions.forEach(session => {
-          if (!Array.isArray(session.quiz)) return;
-          session.quiz.forEach(q => {
-            if (!KNOWN_QUIZ_TYPES.has(q.type)) {
-              q.type = Array.isArray(q.options) && q.options.length > 0 ? 'mcq' : 'subjective';
-            }
-          });
-        });
-
-        let sessions = rawSessions.map((s, i) => {
-          const dayNumber = s.dayNumber || (i + 1);
-          const unlockDate = new Date(startDate);
-          unlockDate.setDate(unlockDate.getDate() + (dayNumber - 1));
-          return { ...s, dayNumber, sessionIndex: i, unlockDate: unlockDate.toISOString() };
-        });
-
-        // Generate every remaining day's Knowledge Quiz NOW, in parallel, so
-        // it's already sitting in the DB before this employee ever opens any
-        // specific day — the main content-generation call above can omit or
-        // truncate a session's quiz if the response nears its token budget,
-        // and this closes that gap regardless of cause. Without this, the
-        // first time a day without an embedded quiz was opened, the employee
-        // sat on a live "Generating your knowledge quiz…" LLM call.
-        sessions = await ensureAllSessionQuizzes(sessions, { moduleTitle: moduleContent?.title, moduleDescription: moduleContent?.description });
-
-        const estimatedDays = sessions.length;
-        const endDate = new Date(startDate);
-        endDate.setDate(endDate.getDate() + estimatedDays + 2);
-
-        const moduleTitle = moduleContent?.title || `${classification} Training Plan: ${skills.slice(0, 2).join(' & ')}`;
-        console.log(`[auto-assign] Creating module "${moduleTitle}" (${sessions.length} sessions, ${depth.difficulty})`);
-
-        // Derived from this employee's ACTUAL generated sessions (not a
-        // separate LLM call) — the Plan/Roadmap tab previously showed
-        // nothing for auto-assigned modules because this pipeline never
-        // populated a `roadmap` field at all, even though the module-level
-        // objectives/expectedOutcomes/pathType below were already being
-        // generated per-employee and simply never surfaced anywhere.
-        const phaseSplit = Math.max(1, Math.ceil(sessions.length / 3));
-        const roadmap = [
-          {
-            title: 'Foundation',
-            description: `Days 1-${Math.min(phaseSplit, sessions.length)}: ${sessions.slice(0, phaseSplit).map(s => s.title).join('; ')}`,
-            duration: `Day${phaseSplit > 1 ? 's' : ''} 1-${Math.min(phaseSplit, sessions.length)}`,
-          },
-          ...(sessions.length > phaseSplit ? [{
-            title: 'Application',
-            description: `Days ${phaseSplit + 1}-${Math.min(phaseSplit * 2, sessions.length)}: ${sessions.slice(phaseSplit, phaseSplit * 2).map(s => s.title).join('; ')}`,
-            duration: `Days ${phaseSplit + 1}-${Math.min(phaseSplit * 2, sessions.length)}`,
-          }] : []),
-          ...(sessions.length > phaseSplit * 2 ? [{
-            title: 'Mastery',
-            description: `Days ${phaseSplit * 2 + 1}-${sessions.length}: ${sessions.slice(phaseSplit * 2).map(s => s.title).join('; ')}`,
-            duration: `Days ${phaseSplit * 2 + 1}-${sessions.length}`,
-          }] : []),
-        ];
-
-        // Create module in DB (null createdBy avoids FK issues)
-        const newModule = await db.createModule({
-          title: moduleTitle,
-          description: moduleContent?.description || `Personalized ${depth.difficulty} training for ${jobRole} targeting: ${skills.join(', ')}`,
-          category: jobRole || 'Training',
-          difficulty: depth.difficulty,
-          estimatedDuration: `${estimatedDays} days`,
-          skills,
-          tasks: sessions.map(s => ({
-            title: s.title, duration: s.duration, type: 'session',
-            dayNumber: s.dayNumber, topics: s.topics || [],
-          })),
-          resources: moduleContent?.resources || [],
-          completionCriteria: 'Complete all sessions and quizzes',
-          progressTracking: true,
-          companyId: req.user.companyId || null,
-          content: {
-            isMandatory: true,
-            sessions,
-            objectives: moduleContent?.objectives || skills.map(s => `Master ${s} skills`),
-            expectedOutcomes: moduleContent?.expectedOutcomes || skills.map(s => `Apply ${s} confidently in day-to-day ${jobRole} work`),
-            roadmap,
-            pathType: depth.pathType,
-            dailyMinutes: depth.dailyMinutes,
-            estimatedMinutesTotal: depth.dailyMinutes * sessions.length,
-            milestones: [
-              { at: 1, label: 'Journey started' },
-              ...(sessions.length >= 4 ? [{ at: Math.ceil(sessions.length / 2), label: 'Halfway checkpoint' }] : []),
-              { at: sessions.length, label: sessions.length > 1 ? 'Capstone & completion' : 'Completion' },
-            ],
-            assessmentSource: report.id,
-            jobRole,
-            assessmentGaps: skills,
-            classification,
-            score,
-            startDate: startDate.toISOString(),
-            endDate: endDate.toISOString(),
-            contentGeneratedAt: new Date().toISOString(),
-          },
-        }, null);
-
-        const moduleId = newModule?.id;
-        if (!moduleId) {
-          console.error('[auto-assign] Module creation returned no ID — possible DB schema issue. Check Supabase modules table.');
-          await Reports.update(report.id, { moduleGenerationStatus: 'failed', moduleGenerationError: 'Module creation returned no ID' }).catch(() => {});
-          await PendingModules.update(pmRecordId, { status: 'failed', error: 'Module creation returned no ID', updatedAt: new Date().toISOString() }).catch(() => {});
-          return;
-        }
-        console.log(`[auto-assign] Module created: id=${moduleId}`);
-
-        // 3. Generated status
-        await Reports.update(report.id, { moduleGenerationStatus: 'generated', generatedModuleId: moduleId }).catch(() => {});
-        await PendingModules.update(pmRecordId, { status: 'generated', moduleId, updatedAt: new Date().toISOString() }).catch(() => {});
-
-        // Verify sessions were persisted — re-fetch and patch if content is empty
-        try {
-          const saved = await db.getModuleById(moduleId);
-          const savedSessions = saved?.content?.sessions || saved?.sessions || [];
-          if (savedSessions.length === 0 && sessions.length > 0) {
-            console.warn(`[auto-assign] Sessions missing from saved module ${moduleId} — patching content`);
-            await db.updateModule(moduleId, {
-              content: {
-                isMandatory: true,
-                sessions,
-                objectives: moduleContent?.objectives || skills.map(s => `Master ${s} skills`),
-                assessmentSource: report.id,
-                jobRole,
-                assessmentGaps: skills,
-                classification,
-                score,
-                startDate: startDate.toISOString(),
-                endDate: endDate.toISOString(),
-                contentGeneratedAt: new Date().toISOString(),
-              },
-            });
-            console.log(`[auto-assign] Sessions patched for module ${moduleId}`);
-          }
-        } catch (verifyErr) {
-          console.warn(`[auto-assign] Session verify failed for ${moduleId}:`, verifyErr.message);
-        }
-
-        // Deepen each day's content in the background, one day per call, so
-        // every day gets its own full token budget instead of 1/Nth of a
-        // single shared 8k response. Day-locking means day N is not reachable
-        // until day N, so this lands long before anyone can open it.
-        startDeepContentJob(moduleId, {
-          moduleTitle,
-          moduleDescription: moduleContent?.description || '',
-          jobRole,
-          jdContext,
-          gaps: skills,
-          difficulty: depth.difficulty,
-        });
-
-        // Create assignment — assigned_by MUST be null (not 'system') due to FK constraint
-        await UserStore.createAssignment({
-          type: 'module',
-          assignable_id: moduleId,
-          assignable_type: 'module',
-          assigned_by: null,
-          assigned_to_user: targetUserId,
-          assigned_by_manager: null,
-          priority: depth.priority,
-          due_date: endDate.toISOString(),
-          status: 'assigned',
-          progress: 0,
-          title: moduleTitle,
-        });
-        console.log(`[auto-assign] Assignment created for user=${targetUserId}`);
-
-        // Create DataStore module_assignment record
-        await ModuleAssignments.create({
-          id: randomUUID(),
-          moduleId,
-          userId: targetUserId,
-          isMandatory: true,
-          assignedAt: startDate.toISOString(),
-          assignedBy: null,
-          status: 'assigned',
-          assessmentReportId: report.id,
-          startDate: startDate.toISOString(),
-          endDate: endDate.toISOString(),
-          dueDate: endDate.toISOString(),
-        });
-
-        // 4. Assigned status
-        await Reports.update(report.id, { moduleGenerationStatus: 'assigned', generatedModuleId: moduleId }).catch(() => {});
-        await PendingModules.update(pmRecordId, { status: 'assigned', moduleId, updatedAt: new Date().toISOString() }).catch(() => {});
-
-        console.log(`[auto-assign] ✅ Complete — module "${moduleTitle}" assigned to user ${targetUserId}`);
-      } catch (e) {
-        console.error('[auto-assign] FAILED:', e.message);
-        if (e.stack) console.error('[auto-assign] Stack:', e.stack.split('\n').slice(0, 5).join('\n'));
-        await Reports.update(report.id, { moduleGenerationStatus: 'failed', moduleGenerationError: e.message }).catch(() => {});
-        await PendingModules.update(pmRecordId, { status: 'failed', error: e.message, updatedAt: new Date().toISOString() }).catch(() => {});
-      }
+    setImmediate(() => {
+      generatePostAssessmentModule({
+        assessment,
+        report,
+        userId: req.user.userId,
+        userName: req.user.name,
+        companyId: req.user.companyId || 'default',
+      });
     });
 
     res.json({ success: true, data: { report, scoring }, error: null });
@@ -2989,6 +2576,441 @@ router.delete('/:id', authenticate, requireRole('admin', 'manager'), async (req,
   } catch (e) {
     console.error('[assessments DELETE :id] error:', e.message);
     res.status(500).json({ success: false, data: null, error: 'Failed to delete assessment' });
+  }
+});
+
+/**
+ * Generates and assigns a personalized post-assessment training module for a
+ * completed assessment report. Idempotent per report.id and safe to re-run
+ * during backfill for any completed assessments that missed module generation.
+ */
+export async function generatePostAssessmentModule({ assessment, report, userId, userName, companyId = 'default' }) {
+  const pmRecordId = `pm_${report.id}`;
+  const targetUserId = userId || report.userId || report.user_id;
+  const resolvedCompanyId = companyId || report.companyId || assessment?.companyId || 'default';
+  const assessmentId = assessment?.id || report.assessmentId;
+  const assessmentTitle = assessment?.title || report.assessmentTitle || 'Assessment';
+
+  const upsertPending = async (fields) => {
+    const existing = await PendingModules.getById(pmRecordId).catch(() => null);
+    if (existing) {
+      return PendingModules.update(pmRecordId, { ...fields, updatedAt: new Date().toISOString() }).catch(() => {});
+    }
+    return PendingModules.create({
+      id: pmRecordId,
+      assessmentId,
+      assessmentTitle,
+      reportId: report.id,
+      userId: targetUserId,
+      userName: userName || report.userName || 'Employee',
+      companyId: resolvedCompanyId,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      ...fields,
+    }).catch(() => {});
+  };
+
+  try {
+    const companySettings = await PlatformSettings.getByCompany(resolvedCompanyId).catch(() => null);
+    const autoModuleDisabled = assessment?.autoGenerateModules === false ||
+                              companySettings?.general?.autoPostAssessmentModules === false;
+
+    const user = await UserStore.getUserById(targetUserId).catch(() => null);
+    const score = report.score || 0;
+
+    if (autoModuleDisabled) {
+      console.log(`[post-assessment] Auto module disabled for assessment=${assessmentId} user=${targetUserId}.`);
+      await Reports.update(report.id, { moduleGenerationStatus: 'not_required' }).catch(() => {});
+      await upsertPending({ status: 'not_required', userName: user?.name || userName || 'Employee' });
+      return { status: 'not_required' };
+    }
+
+    // Idempotency: skip if already assigned for this submission
+    const existingMA = (await ModuleAssignments.getByUserId(targetUserId).catch(() => [])).find(a => a.assessmentReportId === report.id);
+    if (existingMA) {
+      console.log(`[auto-assign] Module already assigned for report=${report.id}, skipping duplicate generation.`);
+      await Reports.update(report.id, { moduleGenerationStatus: 'assigned', generatedModuleId: existingMA.moduleId }).catch(() => {});
+      await upsertPending({ status: 'assigned', moduleId: existingMA.moduleId });
+      return { status: 'already_assigned', moduleId: existingMA.moduleId };
+    }
+
+    // 1. Pending status
+    await Reports.update(report.id, { moduleGenerationStatus: 'pending' }).catch(() => {});
+    await upsertPending({ status: 'pending', userName: user?.name || userName || 'Employee' });
+
+    // 2. Processing status
+    await Reports.update(report.id, { moduleGenerationStatus: 'processing' }).catch(() => {});
+    await upsertPending({ status: 'processing' });
+
+    console.log(`[auto-assign] Starting module generation for user=${targetUserId} report=${report.id}`);
+
+    const skills = report.weakAreas?.length > 0
+      ? report.weakAreas
+      : report.missingCompetencies?.length > 0
+        ? report.missingCompetencies
+        : ['Core Skills'];
+    const jdContext = (user?.jobDescription || '').slice(0, 2000);
+    const jdSkillsCtx = (user?.jdSkills || []).join(', ');
+    const jobRole = report.jobRole || user?.jobRole || 'Professional';
+    const classification = report.performanceClassification?.label || (score >= 95 ? 'Outstanding' : 'Average');
+
+    // ── Adaptive learning-path sizing (enterprise LMS pattern) ──────────
+    const depthMap = {
+      'Critical':         { numSessions: 8, difficulty: 'beginner',     priority: 'urgent', pathType: 'Extended Learning Journey',  dailyMinutes: 60 },
+      'Needs Improvement':{ numSessions: 6, difficulty: 'intermediate', priority: 'high',   pathType: 'Structured Learning Plan',   dailyMinutes: 50 },
+      'Average':          { numSessions: 5, difficulty: 'intermediate', priority: 'high',   pathType: 'Standard Learning Plan',     dailyMinutes: 45 },
+      'Good':             { numSessions: 4, difficulty: 'intermediate', priority: 'medium', pathType: 'Focused Learning Plan',      dailyMinutes: 40 },
+      'Excellent':        { numSessions: 3, difficulty: 'advanced',     priority: 'medium', pathType: 'Targeted Skill Boost',       dailyMinutes: 35 },
+      'Outstanding':      { numSessions: 2, difficulty: 'advanced',     priority: 'low',    pathType: 'Refresher',                  dailyMinutes: 30 },
+    };
+    const base = depthMap[classification] || depthMap['Average'];
+    const gapCount = skills.length;
+    let numSessions = base.numSessions;
+    if (gapCount >= 6) numSessions += 2;
+    else if (gapCount >= 4) numSessions += 1;
+    else if (gapCount <= 1 && numSessions > 3) numSessions -= 1;
+    const jdComplexity = (user?.jdSkills?.length || 0) >= 8 || jdContext.length > 1500;
+    if (jdComplexity && numSessions < 10) numSessions += 1;
+    numSessions = Math.min(Math.max(numSessions, 2), 10);
+    const depth = { ...base, numSessions };
+
+    let moduleContent = null;
+    try {
+      const prompt = `Design a personalized corporate learning journey for an employee based on their assessment results. You are an enterprise L&D instructional designer.
+
+=== PERSONALIZATION PRIORITY (highest first) ===
+1. Assessment performance: ${classification}, score ${score}%
+2. Specific skill gaps found in the assessment (listed below)
+3. Job Description requirements
+4. Job Role: ${jobRole}
+
+=== EMPLOYEE CONTEXT ===
+Job Role: ${jobRole}
+Classification: ${classification} (Score: ${score}%)
+Path Type: ${depth.pathType} (${depth.numSessions} days, ~${depth.dailyMinutes} min/day)
+${jdSkillsCtx ? `JD Skills: ${jdSkillsCtx}` : ''}
+${jdContext ? `Job Description:\n${jdContext}` : ''}
+
+=== SKILL GAPS (address ALL of these) ===
+${skills.map((s, i) => `${i + 1}. ${s}`).join('\n')}
+
+=== LEARNING JOURNEY DESIGN RULES ===
+1. Generate EXACTLY ${depth.numSessions} sessions — one per day, ~${depth.dailyMinutes} minutes each.
+2. Each session must directly address a specific skill gap above. Cover ALL gaps across the journey.
+3. Session content must match the employee's job domain (${jobRole}) — no generic tech content for non-technical roles.
+4. Progressive structure: Day 1 = foundations of the weakest area; middle days = applied practice per gap; the FINAL session = capstone that integrates all gaps (mark it "type": "capstone") with a realistic workplace case study and a slightly harder final quiz.
+5. Each session MUST include:
+   - learningObjectives: 2-3 specific "By the end of this session you will be able to..." statements
+   - topics, keyPoints (6-8 substantial, specific takeaways — this is the core content, not a summary afterthought)
+   - definitions: 3-4 domain-specific terms this employee needs for this exact topic, each with a precise definition
+   - explanation: 2-3 paragraphs teaching the material like a subject-matter expert briefing this specific employee — reference their actual JD wording or assessment gap wording where relevant, not generic industry boilerplate
+   - visual: ONLY when genuinely natural for this session's content — a flowchart for a real sequential process, or a bar/pie chart for genuinely comparable/proportional data; set type "none" and omit flowSteps/data otherwise. Never force one.
+   - quiz: 3-5 scenario-based multiple-choice questions on that day's topic
+6. Do NOT include a practical exercise or case study — the platform's quiz already handles applied assessment; keep this response focused on explanation/keyPoints/definitions/visual/quiz.
+7. Vary sentence structure and phrasing across sessions and avoid interchangeable filler ("plays a crucial role", "in today's fast-paced environment") — every session should read like it could only apply to THIS employee's actual role and gaps, not be reusable verbatim for a different one.
+8. Module-level: objectives (what the journey covers) and expectedOutcomes (observable on-the-job behaviors after completion).
+
+Return ONLY valid JSON matching exactly this structure:
+{
+  "title": "string (specific, not generic)",
+  "description": "string (2-3 sentences)",
+  "objectives": ["string", ...],
+  "expectedOutcomes": ["observable on-the-job behavior", ...],
+  "estimatedDuration": "${depth.numSessions} days",
+  "sessions": [
+    {
+      "title": "string",
+      "dayNumber": 1,
+      "type": "learning | capstone",
+      "duration": "${depth.dailyMinutes} mins",
+      "learningObjectives": ["By the end of this session...", ...],
+      "topics": ["string", ...],
+      "keyPoints": ["string", ...],
+      "definitions": [{"term": "string", "definition": "string"}, ...],
+      "explanation": "2-3 paragraphs, specific to this employee's role/gap/JD",
+      "visual": {
+        "type": "flowchart | bar | pie | none",
+        "title": "string",
+        "flowSteps": ["only when type is flowchart"],
+        "data": [{"label": "string", "value": 0}]
+      },
+      "quiz": [
+        {
+          "question": "scenario-based question",
+          "options": ["A) ...", "B) ...", "C) ...", "D) ..."],
+          "answer": "A",
+          "explanation": "string"
+        }
+      ]
+    }
+  ]
+}`;
+
+      const cacheKey = `autoassign_module_${LLMCache.hash(jobRole + skills.join(',') + classification + depth.numSessions + jdContext.slice(0, 100))}`;
+      const cached = LLMCache.get(cacheKey);
+      if (cached) {
+        moduleContent = cached;
+      } else {
+        const result = await GeminiService.generateJSON(prompt, '', { maxTokens: 8000 });
+        if (result?.sessions && Array.isArray(result.sessions) && result.sessions.length > 0) {
+          moduleContent = result;
+          LLMCache.set(cacheKey, moduleContent, LLMCache.TTL.MODULE);
+          console.log(`[auto-assign] Generated module: "${moduleContent.title}" with ${moduleContent.sessions?.length} sessions`);
+        }
+      }
+    } catch (e) {
+      console.warn('[auto-assign] Module generation failed:', e.message);
+    }
+
+    // Build sessions with day-based unlock dates
+    const startDate = new Date();
+    const rawSessions = moduleContent?.sessions?.length > 0
+      ? moduleContent.sessions
+      : Array.from({ length: depth.numSessions }, (_, i) => {
+          const isCapstone = i === depth.numSessions - 1;
+          const STAGES = ['Applied', 'Advanced', 'In Practice', 'Review & Integration'];
+          const s = i < skills.length
+            ? skills[i]
+            : `${skills[i % skills.length]} — ${STAGES[Math.min(Math.floor(i / skills.length) - 1, STAGES.length - 1)]}`;
+          return {
+            title: isCapstone ? `Day ${i + 1}: Capstone — Applying ${skills.slice(0, 3).join(', ')}` : `Day ${i + 1}: ${s}`,
+            dayNumber: i + 1,
+            type: isCapstone ? 'capstone' : 'learning',
+            duration: `${depth.dailyMinutes} mins`,
+            learningObjectives: isCapstone
+              ? [`By the end of this session you will be able to integrate ${skills.slice(0, 3).join(', ')} in a realistic ${jobRole} scenario`]
+              : [`By the end of this session you will be able to explain the core principles of ${s}`, `By the end of this session you will be able to apply ${s} in your daily ${jobRole} work`],
+            topics: [s],
+            keyPoints: [`Understanding ${s}`, `Applying ${s} in ${jobRole} context`, `Common pitfalls with ${s}`, `How ${s} connects to your day-to-day ${jobRole} responsibilities`],
+            definitions: [{ term: s, definition: `A skill area identified in your assessment as needing development, specific to the ${jobRole} role.` }],
+            explanation: `This session focuses on ${s}, one of the gap areas identified in your recent assessment. Strengthening ${s} directly supports your effectiveness as a ${jobRole}, and the concepts here build toward the capstone session where you'll apply everything together.`,
+            visual: { type: 'none' },
+            quiz: [{
+              question: `What is the most important aspect of ${s} for a ${jobRole}?`,
+              options: ['A) Memorizing theory only', `B) Applying ${s} practically`, 'C) Avoiding it entirely', 'D) Delegating to others'],
+              answer: 'B',
+              explanation: `Practical application of ${s} is critical for ${jobRole} effectiveness.`,
+            }],
+          };
+        });
+
+    const KNOWN_QUIZ_TYPES = new Set(['mcq', 'fill_blank', 'subjective']);
+    rawSessions.forEach(session => {
+      if (!Array.isArray(session.quiz)) return;
+      session.quiz.forEach(q => {
+        if (!KNOWN_QUIZ_TYPES.has(q.type)) {
+          q.type = Array.isArray(q.options) && q.options.length > 0 ? 'mcq' : 'subjective';
+        }
+      });
+    });
+
+    let sessions = rawSessions.map((s, i) => {
+      const dayNumber = s.dayNumber || (i + 1);
+      const unlockDate = new Date(startDate);
+      unlockDate.setDate(unlockDate.getDate() + (dayNumber - 1));
+      return { ...s, dayNumber, sessionIndex: i, unlockDate: unlockDate.toISOString() };
+    });
+
+    sessions = await ensureAllSessionQuizzes(sessions, { moduleTitle: moduleContent?.title, moduleDescription: moduleContent?.description });
+
+    const estimatedDays = sessions.length;
+    const endDate = new Date(startDate);
+    endDate.setDate(endDate.getDate() + estimatedDays + 2);
+
+    const moduleTitle = moduleContent?.title || `${classification} Training Plan: ${skills.slice(0, 2).join(' & ')}`;
+    console.log(`[auto-assign] Creating module "${moduleTitle}" (${sessions.length} sessions, ${depth.difficulty})`);
+
+    const phaseSplit = Math.max(1, Math.ceil(sessions.length / 3));
+    const roadmap = [
+      {
+        title: 'Foundation',
+        description: `Days 1-${Math.min(phaseSplit, sessions.length)}: ${sessions.slice(0, phaseSplit).map(s => s.title).join('; ')}`,
+        duration: `Day${phaseSplit > 1 ? 's' : ''} 1-${Math.min(phaseSplit, sessions.length)}`,
+      },
+      ...(sessions.length > phaseSplit ? [{
+        title: 'Application',
+        description: `Days ${phaseSplit + 1}-${Math.min(phaseSplit * 2, sessions.length)}: ${sessions.slice(phaseSplit, phaseSplit * 2).map(s => s.title).join('; ')}`,
+        duration: `Days ${phaseSplit + 1}-${Math.min(phaseSplit * 2, sessions.length)}`,
+      }] : []),
+      ...(sessions.length > phaseSplit * 2 ? [{
+        title: 'Mastery',
+        description: `Days ${phaseSplit * 2 + 1}-${sessions.length}: ${sessions.slice(phaseSplit * 2).map(s => s.title).join('; ')}`,
+        duration: `Days ${phaseSplit * 2 + 1}-${sessions.length}`,
+      }] : []),
+    ];
+
+    const newModule = await db.createModule({
+      title: moduleTitle,
+      description: moduleContent?.description || `Personalized ${depth.difficulty} training for ${jobRole} targeting: ${skills.join(', ')}`,
+      category: jobRole || 'Training',
+      difficulty: depth.difficulty,
+      estimatedDuration: `${estimatedDays} days`,
+      skills,
+      tasks: sessions.map(s => ({
+        title: s.title, duration: s.duration, type: 'session',
+        dayNumber: s.dayNumber, topics: s.topics || [],
+      })),
+      resources: moduleContent?.resources || [],
+      completionCriteria: 'Complete all sessions and quizzes',
+      progressTracking: true,
+      companyId: resolvedCompanyId === 'default' ? null : resolvedCompanyId,
+      content: {
+        isMandatory: true,
+        sessions,
+        objectives: moduleContent?.objectives || skills.map(s => `Master ${s} skills`),
+        expectedOutcomes: moduleContent?.expectedOutcomes || skills.map(s => `Apply ${s} confidently in day-to-day ${jobRole} work`),
+        roadmap,
+        pathType: depth.pathType,
+        dailyMinutes: depth.dailyMinutes,
+        estimatedMinutesTotal: depth.dailyMinutes * sessions.length,
+        milestones: [
+          { at: 1, label: 'Journey started' },
+          ...(sessions.length >= 4 ? [{ at: Math.ceil(sessions.length / 2), label: 'Halfway checkpoint' }] : []),
+          { at: sessions.length, label: sessions.length > 1 ? 'Capstone & completion' : 'Completion' },
+        ],
+        assessmentSource: report.id,
+        jobRole,
+        assessmentGaps: skills,
+        classification,
+        score,
+        startDate: startDate.toISOString(),
+        endDate: endDate.toISOString(),
+        contentGeneratedAt: new Date().toISOString(),
+      },
+    }, null);
+
+    const moduleId = newModule?.id;
+    if (!moduleId) {
+      console.error('[auto-assign] Module creation returned no ID — possible DB schema issue. Check Supabase modules table.');
+      await Reports.update(report.id, { moduleGenerationStatus: 'failed', moduleGenerationError: 'Module creation returned no ID' }).catch(() => {});
+      await upsertPending({ status: 'failed', error: 'Module creation returned no ID' });
+      return { status: 'failed', error: 'Module creation returned no ID' };
+    }
+    console.log(`[auto-assign] Module created: id=${moduleId}`);
+
+    await Reports.update(report.id, { moduleGenerationStatus: 'generated', generatedModuleId: moduleId }).catch(() => {});
+    await upsertPending({ status: 'generated', moduleId });
+
+    try {
+      const saved = await db.getModuleById(moduleId);
+      const savedSessions = saved?.content?.sessions || saved?.sessions || [];
+      if (savedSessions.length === 0 && sessions.length > 0) {
+        console.warn(`[auto-assign] Sessions missing from saved module ${moduleId} — patching content`);
+        await db.updateModule(moduleId, {
+          content: {
+            isMandatory: true,
+            sessions,
+            objectives: moduleContent?.objectives || skills.map(s => `Master ${s} skills`),
+            assessmentSource: report.id,
+            jobRole,
+            assessmentGaps: skills,
+            classification,
+            score,
+            startDate: startDate.toISOString(),
+            endDate: endDate.toISOString(),
+            contentGeneratedAt: new Date().toISOString(),
+          },
+        });
+      }
+    } catch (verifyErr) {
+      console.warn(`[auto-assign] Session verify failed for ${moduleId}:`, verifyErr.message);
+    }
+
+    startDeepContentJob(moduleId, {
+      moduleTitle,
+      moduleDescription: moduleContent?.description || '',
+      jobRole,
+      jdContext,
+      gaps: skills,
+      difficulty: depth.difficulty,
+    });
+
+    await UserStore.createAssignment({
+      type: 'module',
+      assignable_id: moduleId,
+      assignable_type: 'module',
+      assigned_by: null,
+      assigned_to_user: targetUserId,
+      assigned_by_manager: null,
+      priority: depth.priority,
+      due_date: endDate.toISOString(),
+      status: 'assigned',
+      progress: 0,
+      title: moduleTitle,
+    });
+    console.log(`[auto-assign] Assignment created for user=${targetUserId}`);
+
+    await ModuleAssignments.create({
+      id: randomUUID(),
+      moduleId,
+      userId: targetUserId,
+      isMandatory: true,
+      assignedAt: startDate.toISOString(),
+      assignedBy: null,
+      status: 'assigned',
+      assessmentReportId: report.id,
+      startDate: startDate.toISOString(),
+      endDate: endDate.toISOString(),
+      dueDate: endDate.toISOString(),
+    });
+
+    await Reports.update(report.id, { moduleGenerationStatus: 'assigned', generatedModuleId: moduleId }).catch(() => {});
+    await upsertPending({ status: 'assigned', moduleId });
+
+    console.log(`[auto-assign] ✅ Complete — module "${moduleTitle}" assigned to user ${targetUserId}`);
+    return { status: 'assigned', moduleId };
+  } catch (e) {
+    console.error('[auto-assign] FAILED:', e.message);
+    if (e.stack) console.error('[auto-assign] Stack:', e.stack.split('\n').slice(0, 5).join('\n'));
+    await Reports.update(report.id, { moduleGenerationStatus: 'failed', moduleGenerationError: e.message }).catch(() => {});
+    await upsertPending({ status: 'failed', error: e.message });
+    return { status: 'failed', error: e.message };
+  }
+}
+
+router.post('/backfill-missing-modules', authenticate, requireRole('admin', 'superadmin'), async (req, res) => {
+  try {
+    const companyId = req.user?.companyId || 'default';
+    const [allReports, allAssessments, allUsers] = await Promise.all([
+      Reports.getAll(),
+      Assessments.getAll(),
+      UserStore.getAllUsers({}),
+    ]);
+    const assessmentMap = new Map((allAssessments || []).map(a => [a.id, a]));
+    const companyUserIds = new Set(
+      (allUsers || [])
+        .filter(u => companyId === 'default' || (u.companyId || 'default') === companyId)
+        .map(u => u.userId || u.id)
+    );
+
+    // Latest report per (userId, assessmentId)
+    const latestByPair = new Map();
+    for (const r of (allReports || []).slice().sort((a, b) => new Date(a.submittedAt || 0) - new Date(b.submittedAt || 0))) {
+      const uid = r.userId || r.user_id;
+      if (!uid || !companyUserIds.has(uid)) continue;
+      latestByPair.set(`${uid}:::${r.assessmentId || r.assessmentTitle}`, r);
+    }
+
+    const results = [];
+    for (const report of latestByPair.values()) {
+      const uid = report.userId || report.user_id;
+      const existingMA = (await ModuleAssignments.getByUserId(uid).catch(() => [])).find(a => a.assessmentReportId === report.id);
+      if (existingMA) continue;
+      const assessment = assessmentMap.get(report.assessmentId) || null;
+      const outcome = await generatePostAssessmentModule({
+        assessment,
+        report,
+        userId: uid,
+        userName: report.userName,
+        companyId,
+      });
+      results.push({ userId: uid, userName: report.userName, reportId: report.id, ...outcome });
+    }
+
+    res.json({ success: true, data: { processed: results.length, results }, error: null });
+  } catch (e) {
+    console.error('[POST /api/assessments/backfill-missing-modules]', e);
+    res.status(500).json({ success: false, data: null, error: 'Failed to backfill missing modules' });
   }
 });
 
